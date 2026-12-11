@@ -1,4 +1,4 @@
-"""Headless checks for kinematics, physics, gestures, and the auto cycle."""
+"""Headless checks for 3D kinematics, physics, gestures, scene, and auto cycle."""
 from __future__ import annotations
 
 import math
@@ -8,7 +8,7 @@ from pathlib import Path
 
 from config import Config, load_config
 from gestures import GestureTracker, HandSample, classify
-from robot import RobotArm
+from robot import RobotArm, _distance
 from session import Session
 
 WRIST = (0.50, 0.78)
@@ -46,25 +46,48 @@ class KinematicsTests(unittest.TestCase):
         self.arm = RobotArm(cfg.arm, cfg.world)
 
     def test_ik_round_trip(self):
-        for hold in ((0.45, 0.18), (0.45, 0.30), (0.55, 0.62), (0.86, 0.58)):
+        for hold in (
+            (0.42, -0.18, 0.04),
+            (0.45, 0.00, 0.20),
+            (0.30, 0.55, 0.32),
+            (0.60, 0.25, 0.50),
+        ):
             joints = self.arm.ik_to_hold(hold)
             _, _, _, reached = self.arm.forward(joints)
-            self.assertAlmostEqual(reached[0], hold[0], places=6)
-            self.assertAlmostEqual(reached[1], hold[1], places=6)
+            for axis in range(3):
+                self.assertAlmostEqual(reached[axis], hold[axis], places=6)
+
+    def test_workspace_clamps_radius_and_height(self):
+        cfg = Config()
+        far = self.arm.clamp_hold(5.0, 0.0, 99.0)
+        radius = self.arm.arm.reach_limits[1]
+        self.assertAlmostEqual(math.hypot(far[0], far[1]), radius, places=9)
+        self.assertAlmostEqual(far[2], cfg.arm.height_limits[1], places=9)
+
+    def test_workspace_clamps_yaw(self):
+        target = self.arm.arm.yaw_limits[1] + 0.5
+        point = self.arm.clamp_hold(math.cos(target), math.sin(target), 0.3)
+        yaw = math.atan2(point[1], point[0])
+        self.assertAlmostEqual(yaw, self.arm.arm.yaw_limits[1], places=9)
+
+    def test_hold_is_below_wrist(self):
+        joints = self.arm.ik_to_hold((0.42, -0.18, 0.04))
+        _, _, wrist, hold = self.arm.forward(joints)
+        self.assertGreater(wrist[2], hold[2])
+        self.assertEqual(hold[0], wrist[0])
+        self.assertEqual(hold[1], wrist[1])
 
     def test_joint_speed_limit(self):
-        self.arm.target_joints = list(self.arm.ik_to_hold((0.45, 0.18)))
+        self.arm.target_joints = list(self.arm.ik_to_hold((0.42, -0.18, 0.04)))
         before = list(self.arm.joints)
         self.arm.tick(STEP)
         limit = math.radians(Config().arm.speed_deg_per_s) * STEP + 1e-9
         for old, new in zip(before, self.arm.joints):
             self.assertLessEqual(abs(new - old), limit)
-            self.assertGreater(abs(new - old), 0.0)
 
     def test_released_cube_lands_in_bin(self):
-        joints = list(self.arm.ik_to_hold((0.86, 0.58)))
-        self.arm.joints = list(joints)
-        self.arm.target_joints = list(joints)
+        joints = list(self.arm.ik_to_hold((0.28, 0.55, 0.32)))
+        self.arm.joints, self.arm.target_joints = list(joints), list(joints)
         self.arm.held = True
         self.arm.gripper = 0.9
         self.arm.target_gripper = 1.0
@@ -74,13 +97,21 @@ class KinematicsTests(unittest.TestCase):
         self.assertTrue(self.arm.delivered)
 
     def test_cube_away_from_bin_is_not_delivered(self):
-        self.arm.held = True
-        self.arm.cube = [0.40, 0.58]
-        self.arm.gripper = 1.0
+        self.arm.held = False
+        self.arm.cube = [0.42, -0.18, 0.5]
         for _ in range(60):
             self.arm.tick(STEP)
         self.assertFalse(self.arm.delivered)
-        self.assertLessEqual(self.arm.cube[1], 0.18 + 1e-9)
+        floor = self.arm.world.table_height + self.arm.world.cube_size / 2.0
+        self.assertAlmostEqual(self.arm.cube[2], floor, places=9)
+
+    def test_grab_requires_proximity(self):
+        self.arm.steer((0.42, -0.18, 0.04))
+        self.arm.joints = list(self.arm.target_joints)
+        self.arm.target_gripper = 0.0
+        for _ in range(30):
+            self.arm.tick(STEP)
+        self.assertTrue(self.arm.held)
 
 
 class GestureTests(unittest.TestCase):
@@ -131,6 +162,14 @@ class SessionTests(unittest.TestCase):
         self.assertLess(session.arm.gripper, 0.5)
         self.assertLess(session.arm.target_gripper, 0.01)
 
+    def test_manual_steering_moves_tool(self):
+        session = Session(Config())
+        session.update(STEP, hand("palm"), 0)
+        start = session.arm.target_hold()
+        session.update(STEP, hand("palm", (0.85, 0.20)), 60)
+        moved = _distance(start, session.arm.target_hold())
+        self.assertGreater(moved, 0.05)
+
     def test_auto_cycle_places_cube(self):
         session = Session(Config())
         now = 0
@@ -139,7 +178,7 @@ class SessionTests(unittest.TestCase):
             session.update(STEP, hand("fist"), now)
         self.assertEqual(session.mode, "AUTO")
 
-        for _ in range(600):
+        for _ in range(900):
             now += int(STEP * 1000)
             session.update(STEP, hand("none"), now)
             if session.stage == "wait_drop":
@@ -152,7 +191,7 @@ class SessionTests(unittest.TestCase):
             session.update(STEP, hand("palm"), now)
         self.assertTrue(session.arm.delivered)
 
-        for _ in range(240):
+        for _ in range(300):
             now += int(STEP * 1000)
             session.update(STEP, hand("none"), now)
         self.assertEqual(session.mode, "MANUAL")
@@ -178,6 +217,23 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(before, session.arm.target_joints)
 
 
+class SceneTests(unittest.TestCase):
+    def test_offscreen_render_shows_objects(self):
+        try:
+            from scene3d import Scene3D
+        except ImportError:  # pragma: no cover - depends on the VTK install
+            self.skipTest("VTK not installed")
+        cfg = Config()
+        scene = Scene3D(cfg.arm, cfg.world, 320, 240)
+        try:
+            image = scene.render(RobotArm(cfg.arm, cfg.world))
+        finally:
+            scene.close()
+        self.assertEqual(image.shape, (240, 320, 3))
+        blue, green, red = (image[..., i].astype(int) for i in range(3))
+        self.assertGreater(((red > 120) & (green < 80) & (blue < 80)).sum(), 50)
+
+
 class ConfigTests(unittest.TestCase):
     def test_partial_config_keeps_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,7 +241,8 @@ class ConfigTests(unittest.TestCase):
             path.write_text("[arm]\nlength_1 = 0.6\n", encoding="utf-8")
             cfg = load_config(path)
             self.assertEqual(cfg.arm.length_1, 0.6)
-            self.assertEqual(cfg.arm.base, (0.12, 0.46))
+            self.assertEqual(cfg.arm.base, (0.0, 0.0))
+            self.assertEqual(cfg.arm.home, (0.45, 0.0, 0.55))
 
     def test_missing_explicit_path_raises(self):
         with self.assertRaises(FileNotFoundError):

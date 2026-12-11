@@ -1,5 +1,7 @@
-"""OpenCV rendering: camera panel, simulation panel, controls strip."""
+"""OpenCV composite: 3D viewport, webcam panel, status panel, controls strip."""
 from __future__ import annotations
+
+import math
 
 import cv2
 import numpy as np
@@ -14,18 +16,13 @@ CONNECTIONS = (
 )
 
 BACKGROUND = (28, 30, 34)
-BENCH = (90, 90, 96)
-ARM_COLOR = (230, 230, 235)
-JOINT_COLOR = (120, 200, 255)
-CUBE_COLOR = (60, 60, 230)
-BIN_COLOR = (200, 130, 40)
+PANEL = (18, 20, 23)
 TEXT = (245, 245, 245)
 MUTED = (170, 175, 185)
 ALERT = (60, 60, 255)
 GOOD = (90, 220, 120)
-
-WORLD_SPAN_X = 1.20
-WORLD_SPAN_Y = 0.94
+ACCENT = (255, 200, 120)
+LABEL = (120, 200, 255)
 
 
 def _text(image, text, org, scale=0.55, color=TEXT, thickness=1):
@@ -34,33 +31,43 @@ def _text(image, text, org, scale=0.55, color=TEXT, thickness=1):
     )
 
 
-class _View:
-    """World metres -> panel pixels (y up)."""
-
-    def __init__(self, width, height):
-        self.width = width
-        self.height = height
-        self.scale = min(width / WORLD_SPAN_X, height / WORLD_SPAN_Y)
-        self.offset_x = 0.02
-        self.offset_y = 0.02
-
-    def point(self, x, y):
-        return (
-            int((x - self.offset_x) * self.scale),
-            int(self.height - (y - self.offset_y) * self.scale),
-        )
+def render(frame, hand, session, cfg, scene=None):
+    width = cfg.ui.viewport_width
+    height = cfg.ui.viewport_height
+    view = _viewport(session, cfg, scene, width, height)
+    camera = _camera_panel(frame, hand, session, cfg)
+    status = _status_panel(session, cfg)
+    right = np.vstack((camera, status))
+    strip = _controls_strip(width + cfg.ui.camera_width, cfg.ui.strip_height, session)
+    return np.vstack((np.hstack((view, right)), strip))
 
 
-def render(frame, hand, session, cfg):
-    width = cfg.ui.panel_width
-    height = cfg.ui.panel_height
-    left = _camera_panel(frame, hand, session, cfg, width, height)
-    right = _sim_panel(session, cfg, width, height)
-    strip = _controls_strip(width * 2, 96, session)
-    return np.vstack((np.hstack((left, right)), strip))
+def _viewport(session, cfg, scene, width, height):
+    if scene is None:
+        panel = np.full((height, width, 3), BACKGROUND, dtype=np.uint8)
+        message = "3D renderer unavailable - check the VTK install"
+        _text(panel, message, (40, height // 2), 0.7, ALERT, 2)
+        return panel
+    image = scene.render(session.arm)
+    if image.shape[:2] != (height, width):
+        image = cv2.resize(image, (width, height))
+
+    mode = session.mode if session.stage == "idle" else f"{session.mode} / {session.stage}"
+    _text(image, "3D VIEW", (16, 28), 0.6, MUTED, 2)
+    _text(image, mode, (16, height - 40), 0.6, TEXT, 2)
+    _text(image, session.status, (16, height - 14), 0.5, MUTED)
+    _text(image, "drag = orbit   wheel = zoom", (width - 300, 28), 0.45, MUTED)
+
+    if session.estop or session.paused:
+        label = "EMERGENCY STOP" if session.estop else "PAUSED"
+        top = height // 2 - 40
+        cv2.rectangle(image, (0, top), (width, top + 60), (0, 0, 0), -1)
+        _text(image, label, (width // 2 - 130, top + 42), 0.9, ALERT, 2)
+    return image
 
 
-def _camera_panel(frame, hand, session, cfg, width, height):
+def _camera_panel(frame, hand, session, cfg):
+    width, height = cfg.ui.camera_width, cfg.ui.camera_height
     panel = np.full((height, width, 3), BACKGROUND, dtype=np.uint8)
     if frame is not None:
         panel[:] = cv2.resize(frame, (width, height))
@@ -78,81 +85,49 @@ def _camera_panel(frame, hand, session, cfg, width, height):
         _text(panel, "HOLD", (16, 62), 0.5, TEXT)
         cv2.rectangle(panel, (76, 49), (276, 63), (80, 80, 86), -1)
         cv2.rectangle(panel, (76, 49), (76 + int(200 * progress), 63), GOOD, -1)
-
-    mode = session.mode if session.stage == "idle" else f"{session.mode} / {session.stage}"
-    _text(panel, mode, (16, height - 44), 0.6, TEXT, 2)
-    _text(panel, session.status, (16, height - 16), 0.5, MUTED)
-
-    if session.estop or session.paused:
-        message = "EMERGENCY STOP" if session.estop else "PAUSED"
-        top = int(height * 0.5) - 40
-        cv2.rectangle(panel, (0, top), (width, top + 60), (0, 0, 0), -1)
-        _text(panel, message, (int(width * 0.5) - 130, top + 42), 0.9, ALERT, 2)
+    _text(panel, "WEBCAM / TRACKING", (16, height - 16), 0.45, MUTED)
     return panel
 
 
-def _sim_panel(session, cfg, width, height):
-    panel = np.full((height, width, 3), BACKGROUND, dtype=np.uint8)
-    view = _View(width, height)
-    world = cfg.world
+def _status_line(panel, y, label, value, color=TEXT):
+    _text(panel, label, (16, y), 0.42, LABEL)
+    _text(panel, value, (150, y), 0.5, color)
+
+
+def _status_panel(session, cfg):
+    width = cfg.ui.camera_width
+    height = cfg.ui.viewport_height - cfg.ui.camera_height
+    panel = np.full((height, width, 3), PANEL, dtype=np.uint8)
     arm = session.arm
-    base, elbow, wrist, hold = arm.forward()
 
-    _text(panel, "SIM", (14, 26), 0.6, MUTED, 2)
-    cv2.line(
-        panel,
-        view.point(0.0, world.table_height),
-        view.point(WORLD_SPAN_X, world.table_height),
-        BENCH,
-        6,
-    )
+    gesture = session.last_hand.gesture.upper() if session.last_hand else "NONE"
+    _text(panel, "ROBOT STATUS", (16, 26), 0.5, MUTED, 2)
+    y = 58
+    _status_line(panel, y, "GESTURE", gesture, GOOD if gesture != "NONE" else MUTED)
+    y += 30
+    _status_line(panel, y, "CALIB", "yes" if session.cal_center else "no",
+                 GOOD if session.cal_center else MUTED)
+    y += 30
+    grip = "CLOSED" if arm.gripper < 0.5 else "OPEN"
+    extra = " held" if arm.held else " delivered" if arm.delivered else ""
+    _status_line(panel, y, "GRIPPER", f"{grip} {arm.gripper:.2f}{extra}",
+                 GOOD if arm.held else TEXT)
+    y += 30
+    _status_line(panel, y, "SENS", f"{session.sensitivity:.2f}")
+    y += 34
 
-    bin_left = view.point(world.bin_center - world.bin_half_width, world.table_height)
-    bin_top = view.point(world.bin_center + world.bin_half_width, world.bin_rim)
-    cv2.rectangle(
-        panel, (bin_left[0], bin_top[1]), (bin_top[0], bin_left[1]), BIN_COLOR, 2
-    )
-    _text(panel, "BIN", (bin_left[0] + 8, bin_top[1] + 20), 0.45, BIN_COLOR)
+    hx, hy, hz = arm.hold_point()
+    _text(panel, "TOOL XYZ (m)", (16, y), 0.42, LABEL)
+    y += 26
+    _text(panel, f"x {hx:+.2f}   y {hy:+.2f}   z {hz:+.2f}", (16, y), 0.5, TEXT)
+    y += 32
 
-    half = world.cube_size / 2.0
-    cv2.rectangle(
-        panel,
-        view.point(arm.cube[0] - half, arm.cube[1] + half),
-        view.point(arm.cube[0] + half, arm.cube[1] - half),
-        CUBE_COLOR,
-        -1,
-    )
-
-    cv2.line(
-        panel,
-        view.point(base[0], world.table_height),
-        view.point(base[0], base[1]),
-        (70, 74, 82),
-        8,
-    )
-    cv2.line(panel, view.point(*base), view.point(*elbow), ARM_COLOR, 7)
-    cv2.line(panel, view.point(*elbow), view.point(*wrist), ARM_COLOR, 5)
-    for point, radius in ((base, 7), (elbow, 5), (wrist, 4)):
-        cv2.circle(panel, view.point(*point), radius, JOINT_COLOR, -1)
-
-    jaw = 0.012 + 0.020 * arm.gripper
-    for sign in (-1, 1):
-        cv2.line(
-            panel,
-            view.point(hold[0] + sign * jaw * 0.25, hold[1]),
-            view.point(hold[0] + sign * jaw, hold[1] - 0.035),
-            ARM_COLOR,
-            2,
-        )
-
-    cv2.drawMarker(
-        panel,
-        view.point(*arm.target_hold()),
-        (120, 200, 255),
-        cv2.MARKER_CROSS,
-        12,
-        1,
-    )
+    yaw, j1, j2, j3 = (math.degrees(a) for a in arm.joints)
+    _text(panel, "JOINTS (deg)", (16, y), 0.42, LABEL)
+    y += 26
+    _text(panel, f"yaw {yaw:+.0f}  shoulder {j1:+.0f}", (16, y), 0.48, TEXT)
+    y += 24
+    _text(panel, f"elbow {j2:+.0f}  wrist {j3:+.0f}", (16, y), 0.48, TEXT)
     return panel
 
 
@@ -167,8 +142,8 @@ def _controls_strip(width, height, session):
     )
     _text(
         strip,
-        "GESTURES  fist = pick + place   palm = drop + home   pinch = gripper   open hand = steer"
-        f"   (sensitivity {session.sensitivity:.2f})",
+        "GESTURES  open hand = steer yaw + height   pinch = gripper   fist = auto pick + place"
+        f"   palm = drop   (sensitivity {session.sensitivity:.2f})",
         (16, 56),
         0.52,
         MUTED,
@@ -178,6 +153,6 @@ def _controls_strip(width, height, session):
         "AUTO  approach > reach > grip > lift > carry > wait for palm > release > home",
         (16, 82),
         0.48,
-        MUTED,
+        ACCENT,
     )
     return strip

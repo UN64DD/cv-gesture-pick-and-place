@@ -2,3 +2,6 @@
 models/
 __pycache__/
 *.pyc
+
+render_test.png
+_spike_*

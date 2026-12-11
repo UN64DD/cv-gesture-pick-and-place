@@ -29,35 +29,40 @@ class GestureCfg:
 
 @dataclass(frozen=True)
 class ArmCfg:
-    base: tuple[float, float] = (0.12, 0.46)
+    # Base sits on the table; the arm yaws about Z and pitches in that plane.
+    base: tuple[float, float] = (0.0, 0.0)
     length_1: float = 0.50
     length_2: float = 0.40
     wrist_length: float = 0.12
     speed_deg_per_s: float = 90.0
     gripper_speed: float = 2.5
-    home: tuple[float, float] = (0.55, 0.62)
-    joint_1_limits: tuple[float, float] = (-0.5, 1.6)
+    home: tuple[float, float, float] = (0.45, 0.0, 0.55)
+    yaw_limits: tuple[float, float] = (-1.3, 1.3)
+    reach_limits: tuple[float, float] = (0.25, 0.88)
+    height_limits: tuple[float, float] = (0.02, 0.75)
+    joint_1_limits: tuple[float, float] = (-0.6, 1.5)
     joint_2_limits: tuple[float, float] = (-2.6, 0.0)
 
 
 @dataclass(frozen=True)
 class WorldCfg:
-    table_height: float = 0.15
-    cube_start: tuple[float, float] = (0.45, 0.18)
-    cube_size: float = 0.06
-    bin_center: float = 0.86
-    bin_half_width: float = 0.09
-    bin_rim: float = 0.30
+    table_height: float = 0.0
+    cube_start: tuple[float, float] = (0.42, -0.18)
+    cube_size: float = 0.07
+    bin_center: tuple[float, float] = (0.28, 0.55)
+    bin_half_width: float = 0.11
+    bin_rim: float = 0.14
     gravity: float = 9.81
-    workspace_x: tuple[float, float] = (0.30, 1.00)
-    workspace_y: tuple[float, float] = (0.18, 0.62)
 
 
 @dataclass(frozen=True)
 class UICfg:
     window: str = "Gesture Pick and Place"
-    panel_width: int = 640
-    panel_height: int = 480
+    viewport_width: int = 800
+    viewport_height: int = 600
+    camera_width: int = 400
+    camera_height: int = 300
+    strip_height: int = 90
     show_landmarks: bool = True
 
 

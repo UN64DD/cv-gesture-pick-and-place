@@ -1,13 +1,16 @@
-"""Interaction state machine: manual steering, auto pick-and-place, keys."""
+"""Interaction state machine: manual 3D steering, auto pick-and-place, keys."""
 from __future__ import annotations
+
+import math
 
 from gestures import Ema, GestureTracker
 from robot import RobotArm
 
 MODE_MANUAL = "MANUAL"
 MODE_AUTO = "AUTO"
-TRAVEL_Y = 0.58
+TRAVEL_Z = 0.32
 APPROACH_CLEARANCE = 0.12
+MANUAL_RADIUS = 0.50
 
 
 def _clamp(value, low, high):
@@ -64,12 +67,18 @@ class Session:
         self.arm.target_joints = list(self.arm.ik_to_hold(hold))
 
     def _map(self, palm):
-        x0, x1 = self.cfg.world.workspace_x
-        y0, y1 = self.cfg.world.workspace_y
+        """Palm x steers base yaw, palm y steers tool height on a fixed radius."""
+        arm = self.cfg.arm
         cx, cy = self.cal_center
-        x = (x0 + x1) / 2.0 + (palm[0] - cx) * 1.6 * self.sensitivity
-        y = (y0 + y1) / 2.0 - (palm[1] - cy) * 1.2 * self.sensitivity
-        return (_clamp(x, x0, x1), _clamp(y, y0, y1))
+        bx, by, _ = self.arm.base_point()
+        yaw = _clamp((palm[0] - cx) * 2.2 * self.sensitivity, *arm.yaw_limits)
+        low, high = arm.height_limits
+        z = _clamp((low + high) / 2.0 - (palm[1] - cy) * 2.0 * self.sensitivity, low, high)
+        return (
+            bx + MANUAL_RADIUS * math.cos(yaw),
+            by + MANUAL_RADIUS * math.sin(yaw),
+            z,
+        )
 
     # -- auto cycle -------------------------------------------------------
     def start_auto(self):
@@ -86,14 +95,14 @@ class Session:
         self.status = "Auto: picking the cube."
 
     def _advance_auto(self, events):
-        cube_x, cube_y = self.arm.cube
+        cube_x, cube_y, cube_z = self.arm.cube
         if self.stage == "approach":
             self.arm.target_gripper = 1.0
-            self.steer((cube_x, cube_y + APPROACH_CLEARANCE))
+            self.steer((cube_x, cube_y, cube_z + APPROACH_CLEARANCE))
             if self.arm.at_target(0.03):
                 self.stage = "reach"
         elif self.stage == "reach":
-            self.steer((cube_x, cube_y))
+            self.steer((cube_x, cube_y, cube_z))
             if self.arm.at_target(0.015):
                 self.stage = "grip"
         elif self.stage == "grip":
@@ -105,11 +114,12 @@ class Session:
                 self.status = "Auto: missed the cube. Going home."
                 self.stage = "home"
         elif self.stage == "lift":
-            self.steer((cube_x, TRAVEL_Y))
+            self.steer((cube_x, cube_y, TRAVEL_Z))
             if self.arm.at_target(0.03):
                 self.stage = "carry"
         elif self.stage == "carry":
-            self.steer((self.cfg.world.bin_center, TRAVEL_Y))
+            bin_x, bin_y = self.cfg.world.bin_center
+            self.steer((bin_x, bin_y, TRAVEL_Z))
             if self.arm.at_target(0.03):
                 self.stage = "wait_drop"
                 self.status = "Show an open palm to drop the cube."

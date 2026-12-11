@@ -1,4 +1,4 @@
-"""Planar 3-joint arm, analytic IK, and cube physics."""
+"""3D articulated arm (yaw + 3 pitch joints), analytic IK, and cube physics."""
 from __future__ import annotations
 
 import math
@@ -14,7 +14,7 @@ def _clamp(value, low, high):
 
 
 def _distance(a, b):
-    return math.hypot(a[0] - b[0], a[1] - b[1])
+    return math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3)))
 
 
 def _approach(current, target, step):
@@ -24,56 +24,71 @@ def _approach(current, target, step):
 
 
 class RobotArm:
+    """Base yaw plus shoulder/elbow/wrist pitch; the gripper points straight down."""
+
     def __init__(self, arm, world):
         self.arm = arm
         self.world = world
-        self.joints = [0.0, 0.0, 0.0]
-        self.target_joints = [0.0, 0.0, 0.0]
+        # joints = [yaw, shoulder, elbow, wrist] in radians
+        self.joints = [0.0, 0.0, 0.0, 0.0]
+        self.target_joints = [0.0, 0.0, 0.0, 0.0]
         self.gripper = 0.0
         self.target_gripper = 0.0
         self.held = False
         self.delivered = False
-        self.cube = [float(world.cube_start[0]), float(world.cube_start[1])]
+        self.cube = [0.0, 0.0, 0.0]
         self.cube_v = 0.0
         self.reset()
 
     # -- geometry ---------------------------------------------------------
+    def base_point(self):
+        return (
+            self.arm.base[0],
+            self.arm.base[1],
+            self.world.table_height,
+        )
+
     def forward(self, joints=None):
-        joints = self.joints if joints is None else joints
-        j1, j2, j3 = joints
-        base = (self.arm.base[0], self.arm.base[1])
-        elbow = (
-            base[0] + self.arm.length_1 * math.cos(j1),
-            base[1] + self.arm.length_1 * math.sin(j1),
-        )
-        wrist = (
-            elbow[0] + self.arm.length_2 * math.cos(j1 + j2),
-            elbow[1] + self.arm.length_2 * math.sin(j1 + j2),
-        )
-        # j3 is relative to the forearm; IK sets it so the gripper points down.
+        """Return (base, elbow, wrist, hold) as 3D points."""
+        yaw, j1, j2, j3 = self.joints if joints is None else joints
+        bx, by, bz = self.base_point()
+        l1, l2, wl = self.arm.length_1, self.arm.length_2, self.arm.wrist_length
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        c1, s1 = math.cos(j1), math.sin(j1)
+        radial = l1 * c1
+        elbow = (bx + radial * cy, by + radial * sy, bz + l1 * s1)
+        radial += l2 * math.cos(j1 + j2)
+        wrist = (bx + radial * cy, by + radial * sy, bz + l1 * s1 + l2 * math.sin(j1 + j2))
+        # j3 is chosen so the tool axis stays vertical; the direction follows it.
         angle = j1 + j2 + j3
-        hold = (
-            wrist[0] + self.arm.wrist_length * math.cos(angle),
-            wrist[1] + self.arm.wrist_length * math.sin(angle),
-        )
-        return base, elbow, wrist, hold
+        grip = (math.cos(angle) * cy, math.cos(angle) * sy, math.sin(angle))
+        hold = (wrist[0] + wl * grip[0], wrist[1] + wl * grip[1], wrist[2] + wl * grip[2])
+        return (bx, by, bz), elbow, wrist, hold
+
+    def clamp_hold(self, x, y, z):
+        """Keep a target hold point inside the cylindrical workspace."""
+        bx, by, bz = self.base_point()
+        yaw = _clamp(math.atan2(y - by, x - bx), *self.arm.yaw_limits)
+        radius = _clamp(math.hypot(x - bx, y - by), *self.arm.reach_limits)
+        height = _clamp(z, *self.arm.height_limits)
+        return (bx + radius * math.cos(yaw), by + radius * math.sin(yaw), height)
 
     def ik_to_hold(self, hold):
-        """Elbow-up two-link IK; wrist is placed so the gripper points down."""
-        target_x, target_y = hold[0], hold[1] + self.arm.wrist_length
-        dx = target_x - self.arm.base[0]
-        dy = target_y - self.arm.base[1]
+        """Elbow-up two-link IK in the arm plane, then place the wrist vertically."""
+        hx, hy, hz = self.clamp_hold(*hold)
+        bx, by, bz = self.base_point()
         l1, l2 = self.arm.length_1, self.arm.length_2
-        d = _clamp(math.hypot(dx, dy), abs(l1 - l2) + EPS, l1 + l2 - EPS)
-        cos2 = _clamp((d * d - l1 * l1 - l2 * l2) / (2 * l1 * l2), -1.0, 1.0)
+        yaw = math.atan2(hy - by, hx - bx)
+        d = math.hypot(hx - bx, hy - by)
+        dz = hz + self.arm.wrist_length - bz
+        reach = _clamp(math.hypot(d, dz), abs(l1 - l2) + EPS, l1 + l2 - EPS)
+        cos2 = _clamp((reach * reach - l1 * l1 - l2 * l2) / (2 * l1 * l2), -1.0, 1.0)
         j2 = -math.acos(cos2)
-        j1 = math.atan2(dy, dx) - math.atan2(
-            l2 * math.sin(j2), l1 + l2 * math.cos(j2)
-        )
+        j1 = math.atan2(dz, d) - math.atan2(l2 * math.sin(j2), l1 + l2 * math.cos(j2))
         j1 = _clamp(j1, *self.arm.joint_1_limits)
         j2 = _clamp(j2, *self.arm.joint_2_limits)
         j3 = -HALF_PI - (j1 + j2)
-        return (j1, j2, j3)
+        return (yaw, j1, j2, j3)
 
     def hold_point(self):
         return self.forward()[3]
@@ -94,7 +109,7 @@ class RobotArm:
     def tick(self, dt):
         dt = max(dt, 0.0)
         step = math.radians(self.arm.speed_deg_per_s) * dt
-        for index in range(3):
+        for index in range(4):
             self.joints[index] = _approach(
                 self.joints[index], self.target_joints[index], step
             )
@@ -116,10 +131,17 @@ class RobotArm:
         self.target_gripper = 0.0
         self.held = False
         self.delivered = False
-        self.cube = [float(self.world.cube_start[0]), float(self.world.cube_start[1])]
+        self.cube = [
+            float(self.world.cube_start[0]),
+            float(self.world.cube_start[1]),
+            self.world.table_height + self.world.cube_size / 2.0,
+        ]
         self.cube_v = 0.0
 
     # -- cube -------------------------------------------------------------
+    def _cube_floor(self):
+        return self.world.table_height + self.world.cube_size / 2.0
+
     def _try_grab(self):
         if self.held or self.delivered or self.gripper >= GRAB_GRIPPER:
             return
@@ -137,10 +159,16 @@ class RobotArm:
                 self.cube_v = 0.0
             return
         self.cube_v -= self.world.gravity * dt
-        self.cube[1] += self.cube_v * dt
-        floor = self.world.table_height + self.world.cube_size / 2.0
-        if self.cube[1] <= floor:
-            self.cube[1] = floor
+        self.cube[2] += self.cube_v * dt
+        floor = self._cube_floor()
+        if self.cube[2] <= floor:
+            self.cube[2] = floor
             self.cube_v = 0.0
-            if abs(self.cube[0] - self.world.bin_center) <= self.world.bin_half_width:
+            if (
+                math.hypot(
+                    self.cube[0] - self.world.bin_center[0],
+                    self.cube[1] - self.world.bin_center[1],
+                )
+                <= self.world.bin_half_width
+            ):
                 self.delivered = True

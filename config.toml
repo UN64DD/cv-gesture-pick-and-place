@@ -1,0 +1,51 @@
+# Tunables for the gesture pick-and-place demo. Units: metres, degrees, milliseconds.
+# Delete a key to fall back to the built-in default.
+
+[camera]
+index = 0
+width = 640
+height = 480
+fps = 30
+flip_horizontal = true
+model_path = "models/hand_landmarker.task"
+
+[gesture]
+# How long each gesture must be held before it fires.
+fist_hold_ms = 600
+palm_hold_ms = 250
+# Bridge short tracking dropouts without cancelling a hold.
+hand_lost_grace_ms = 300
+# Thumb-to-index distance / palm length below which a pinch counts.
+pinch_ratio = 0.32
+# 0 = raw, 0.95 = very heavy smoothing.
+smoothing = 0.55
+# Hand movement gain; raise it if you must move your hand too far.
+sensitivity = 1.0
+
+[arm]
+base = [0.12, 0.46]
+length_1 = 0.50
+length_2 = 0.40
+wrist_length = 0.12
+speed_deg_per_s = 90.0
+gripper_speed = 2.5
+home = [0.55, 0.62]
+joint_1_limits = [-0.5, 1.6]
+joint_2_limits = [-2.6, 0.0]
+
+[world]
+table_height = 0.15
+cube_start = [0.45, 0.18]
+cube_size = 0.06
+bin_center = 0.86
+bin_half_width = 0.09
+bin_rim = 0.30
+gravity = 9.81
+workspace_x = [0.30, 1.00]
+workspace_y = [0.18, 0.62]
+
+[ui]
+window = "Gesture Pick and Place"
+panel_width = 640
+panel_height = 480
+show_landmarks = true
